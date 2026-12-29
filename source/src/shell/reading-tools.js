@@ -1,0 +1,1901 @@
+/**
+ * ST伴侣 (st-mate) · 清爽阅读小工具：楼层目录（零 API 标题提取 + 搜索 + 书签 + 跳楼）与自动滚动（平滑阅读药丸）
+ * 设计准则：
+ * 1. 楼层目录挂在底栏「☰ 三横」菜单中，平时 0 图标占用；全本地扫描 context.chat，0 Token 消耗，跳楼自动配合流畅渲染窗口按需展开；
+ * 2. 自动滚动从顶栏「Aa → 其它」一键触发，仅在运行时于屏幕右下角浮出单颗极简半透明药丸（暂停/调速/关闭），触屏/滚轮/切后台/到底自动暂停，绝不抢手。
+ */
+
+import { createIconNode, svgMarkup } from '../core/icons.js?v=1.0.8';
+import { closeAllNativeDrawers, toastMessage } from './host-actions.js?v=1.0.8';
+
+export const AUTOSCROLL_SPEEDS = Object.freeze([
+  { id: 'slow', label: '慢', pxPerSec: 28 },
+  { id: 'normal', label: '适中', pxPerSec: 52 },
+  { id: 'fast', label: '快', pxPerSec: 88 },
+  { id: 'turbo', label: '较快', pxPerSec: 136 },
+]);
+
+const BOOKMARK_META_KEY = 'stm_bookmarks';
+const AUTOSCROLL_SPEED_STORAGE_KEY = 'stm_autoscroll_speed_idx_v1';
+const AUTOSCROLL_GPU_SEGMENT_MAX_PX = 1800;
+
+function clampSnippet(text, maxChars = 34) {
+  const clean = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars).trim()}…`;
+}
+
+function stripNonNarrativeBlocks(rawText) {
+  let s = String(rawText ?? '');
+  if (!s) return '';
+  s = s
+    .replace(/<!--[\s\S]*?-->/g, '\n')
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '\n')
+    .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking>/gi, '\n')
+    .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, '\n')
+    .replace(/<inner_thoughts?\b[^>]*>[\s\S]*?<\/inner_thoughts?>/gi, '\n')
+    .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning>/gi, '\n')
+    .replace(/<cot(?:_[a-z0-9_-]+)?\b[^>]*>[\s\S]*?<\/cot(?:_[a-z0-9_-]+)?>/gi, '\n')
+    .replace(/<analysis\b[^>]*>[\s\S]*?<\/analysis>/gi, '\n')
+    .replace(/<reflection\b[^>]*>[\s\S]*?<\/reflection>/gi, '\n')
+    .replace(/<scratchpad\b[^>]*>[\s\S]*?<\/scratchpad>/gi, '\n')
+    .replace(/<review\b[^>]*>[\s\S]*?<\/review>/gi, '\n')
+    .replace(/<audit\b[^>]*>[\s\S]*?<\/audit>/gi, '\n')
+    .replace(/<check(?:list)?\b[^>]*>[\s\S]*?<\/check(?:list)?>/gi, '\n')
+    .replace(/<(?:logic|self|quality|content|safety|persona|consistency)_check\b[^>]*>[\s\S]*?<\/(?:logic|self|quality|content|safety|persona|consistency)_check>/gi, '\n')
+    .replace(/<verify\b[^>]*>[\s\S]*?<\/verify>/gi, '\n')
+    .replace(/<planning?\b[^>]*>[\s\S]*?<\/planning?>/gi, '\n')
+    .replace(/<status(?:bar)?\b[^>]*>[\s\S]*?<\/status(?:bar)?>/gi, '\n')
+    .replace(/<dream_scene\b[^>]*>[\s\S]*?<\/dream_scene>/gi, '\n')
+    .replace(/<scene_(?:info|meta|header)\b[^>]*>[\s\S]*?<\/scene_(?:info|meta|header)>/gi, '\n')
+    .replace(/<bbs_start\b[^>]*>[\s\S]*?<\/bbs_start>/gi, '\n')
+    .replace(/<(?:date|time|location|weather)\b[^>]*>[\s\S]*?<\/(?:date|time|location|weather)>/gi, '\n')
+    .replace(/<meta\b[^>]*>[\s\S]*?<\/meta>/gi, '\n')
+    .replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>/gi, '\n')
+    .replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, '\n')
+    .replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/gi, '\n')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '\n')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '\n')
+    .replace(/<(?:多重审核|自我审核|审核|审校|自检|核查|思考|思考过程|推理|推理过程|思维链|内心独白|状态栏|属性栏|人物状态|系统提示|系统日志|系统记录|旁白注释)\b[^>]*>[\s\S]*?<\/(?:多重审核|自我审核|审核|审校|自检|核查|思考|思考过程|推理|推理过程|思维链|内心独白|状态栏|属性栏|人物状态|系统提示|系统日志|系统记录|旁白注释)>/gi, '\n');
+
+  // 兼容预填 <think> 或中文审核/思考标签导致原始文本开头缺少起始标签、仅有闭合标签的预设输出
+  const orphanCloseMatch = s.match(
+    /<\/(?:think|thinking|thought|reasoning|cot|review|audit|(?:logic|self|quality|content|safety|persona|consistency)_check|多重审核|自我审核|审核|审校|思考|推理|思维链)\s*>/i,
+  );
+  if (orphanCloseMatch && typeof orphanCloseMatch.index === 'number') {
+    const afterClose = s.slice(orphanCloseMatch.index + orphanCloseMatch[0].length);
+    if (afterClose.trim().length > 0) {
+      s = afterClose;
+    }
+  }
+
+  s = s
+    .replace(/```[\s\S]*?```/g, '\n')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|h[1-6]|blockquote)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+  return s;
+}
+
+/**
+ * 从当前已渲染的 `.mes` DOM 节点提取可见正文文本：
+ * - 自动跳过被预设/正则隐藏的元素（details/style/script/display:none/hidden/mes_reasoning），
+ *   彻底杜绝正则隐藏的「多重审核」「状态栏」「内部思考」等文本透进楼层目录。
+ */
+export function extractVisibleDomMesText(mesNode) {
+  if (!mesNode || typeof mesNode.querySelector !== 'function') return '';
+  const textBox = mesNode.querySelector('.mes_text');
+  if (!textBox) return '';
+  if (typeof textBox.cloneNode === 'function') {
+    const clone = textBox.cloneNode(true);
+    if (typeof clone.querySelectorAll === 'function') {
+      const hiddenNodes = clone.querySelectorAll(
+        'details, summary, style, script, noscript, template, iframe, .mes_reasoning, .reasoning_details, [hidden], [aria-hidden="true"]',
+      );
+      for (const node of hiddenNodes) {
+        node?.remove?.();
+      }
+      const styledNodes = clone.querySelectorAll('[style]');
+      for (const node of styledNodes) {
+        const inlineStyle = String(node?.getAttribute?.('style') || '').toLowerCase();
+        if (/(?:^|;)\s*display\s*:\s*none\b/.test(inlineStyle) || /(?:^|;)\s*visibility\s*:\s*hidden\b/.test(inlineStyle)) {
+          node?.remove?.();
+        }
+      }
+    }
+    if (typeof clone.innerHTML === 'string' && clone.innerHTML.trim()) {
+      return stripNonNarrativeBlocks(clone.innerHTML).trim();
+    }
+    return String(clone.textContent || '').trim();
+  }
+  if (typeof textBox.innerText === 'string' && textBox.innerText.trim()) {
+    return stripNonNarrativeBlocks(textBox.innerText).trim();
+  }
+  if (typeof textBox.innerHTML === 'string' && textBox.innerHTML.trim()) {
+    return stripNonNarrativeBlocks(textBox.innerHTML).trim();
+  }
+  return String(textBox.textContent || '').trim();
+}
+
+function cleanInlineMarkdown(line) {
+  return String(line || '')
+    .replace(/^>+\s*/, '')
+    .replace(/[*_`~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isMetadataHeaderLine(cleaned) {
+  if (!cleaned) return true;
+  if (/^(?:日期|时间|地点|位置|场景|天气|坐标|状态|当前时间|当前地点|当前位置|Date|Time|Location|Weather|Scene)\s*[:：]/i.test(cleaned)) {
+    return true;
+  }
+  if (/^\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?(?:\s|$)/.test(cleaned)) {
+    return true;
+  }
+  if (/^[\u4e00-\u9fa5A-Za-z0-9\s]{0,14}\d{2,4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/.test(cleaned)) {
+    return true;
+  }
+  if (/^(?:凌晨|清晨|早晨|早上|上午|中午|正午|午后|下午|傍晚|黄昏|晚上|夜晚|深夜|子时|丑时|寅时|卯时|辰时|巳时|午时|未时|申时|酉时|戌时|亥时)?\s*\d{1,2}:\d{2}(?:\s*(?:[-~—到至]\s*(?:凌晨|清晨|早晨|早上|上午|中午|正午|午后|下午|傍晚|黄昏|晚上|夜晚|深夜)?\s*\d{1,2}:\d{2}))?$/.test(cleaned)) {
+    return true;
+  }
+  if (!/[。！？!?“”「」]/.test(cleaned) && (cleaned.match(/\s+[-—/·>]\s+/g) || []).length >= 2) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 纯本地提取单楼目录标题（零 API 消耗）：
+ * 1. 优先识别开头前 8 行内的 Markdown 标题、章节号（第X章/回/幕/Chapter）或非纯日期方括号场景头；
+ * 2. 否则跳过分割线、杂项与顶部纯日期/时间/地点状态头行，截取正文第一句有效叙事。
+ */
+export function extractFloorCatalogTitle(rawMes, { isUser = false, name = '' } = {}) {
+  const stripped = stripNonNarrativeBlocks(rawMes);
+  const rawLines = stripped
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+
+  const probeLimit = Math.min(rawLines.length, 8);
+  for (let i = 0; i < probeLimit; i += 1) {
+    const line = rawLines[i];
+    const mdHeading = line.match(/^#{1,4}\s+(.+)$/);
+    if (mdHeading) {
+      const cleaned = cleanInlineMarkdown(mdHeading[1]);
+      if (cleaned.length >= 2 && !isMetadataHeaderLine(cleaned)) {
+        return { title: clampSnippet(cleaned, 36), hasHeading: true, plainText: stripped };
+      }
+    }
+
+    const cleaned = cleanInlineMarkdown(line);
+    if (!cleaned || cleaned.length < 2) continue;
+    if (
+      /^(?:第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章回节幕卷集篇]|Chapter\s+\d+|Scene\s+\d+|序章|楔子|尾声|番外)/i.test(
+        cleaned,
+      )
+    ) {
+      return { title: clampSnippet(cleaned, 36), hasHeading: true, plainText: stripped };
+    }
+
+    const bracketScene = cleaned.match(/^[【\[「『]([^】\]」』]{3,48})[】\]」』]$/);
+    if (bracketScene) {
+      const inner = bracketScene[1].trim();
+      if (inner.length >= 3 && !/审查|审核|自检|思考/.test(inner)) {
+        return { title: clampSnippet(inner, 36), hasHeading: true, plainText: stripped };
+      }
+    }
+  }
+
+  let fallbackMetaLine = '';
+  for (const line of rawLines) {
+    const cleaned = cleanInlineMarkdown(line);
+    if (!cleaned || cleaned.length <= 1) continue;
+    if (/^[-_=*~·•—─═.\s]+$/.test(cleaned)) continue;
+    if (isMetadataHeaderLine(cleaned)) {
+      if (!fallbackMetaLine) fallbackMetaLine = cleaned;
+      continue;
+    }
+    const firstSentence = cleaned.split(/(?<=[。！？!?])\s*/)[0] || cleaned;
+    const chosen = firstSentence.length >= 6 ? firstSentence : cleaned;
+    return { title: clampSnippet(chosen, 34), hasHeading: false, plainText: stripped };
+  }
+
+  if (fallbackMetaLine) {
+    return { title: clampSnippet(fallbackMetaLine, 34), hasHeading: false, plainText: stripped };
+  }
+
+  const fallbackName = String(name || '').trim();
+  const fallback = isUser
+    ? `${fallbackName || '我'}的发言`
+    : `${fallbackName || '角色'}的回复（无纯文本）`;
+  return { title: fallback, hasHeading: false, plainText: stripped };
+}
+
+export function readChatBookmarks(ctx) {
+  const raw = ctx?.chatMetadata?.[BOOKMARK_META_KEY];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const idx = Number(key);
+    if (!Number.isInteger(idx) || idx < 0) continue;
+    out[String(idx)] = typeof val === 'string' ? val.trim().slice(0, 40) : '';
+  }
+  return out;
+}
+
+/**
+ * 构建楼层目录列表，支持「仅剧情 / 全部 / 书签」过滤与楼层号/标题/正文关键词检索。
+ */
+export function buildFloorCatalogEntries(
+  chat = [],
+  { bookmarks = {}, filter = 'ai', query = '', domTextByMesId = null } = {},
+) {
+  const list = Array.isArray(chat) ? chat : [];
+  const cleanBookmarks = bookmarks && typeof bookmarks === 'object' ? bookmarks : {};
+  const allItems = [];
+
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const msg = list[idx];
+    if (!msg || typeof msg !== 'object') continue;
+    const rawMes = typeof msg.mes === 'string' ? msg.mes : '';
+    const isHidden = Boolean(msg.is_system);
+    if (isHidden && !rawMes.trim()) continue;
+    const isUser = Boolean(msg.is_user);
+    const name = String(msg.name || (isUser ? '我' : '角色')).trim();
+    const domVisible =
+      domTextByMesId instanceof Map
+        ? domTextByMesId.get(idx) || ''
+        : domTextByMesId && typeof domTextByMesId === 'object'
+          ? domTextByMesId[idx] || domTextByMesId[String(idx)] || ''
+          : '';
+    const sourceMes = typeof domVisible === 'string' && domVisible.trim() ? domVisible : rawMes;
+    const { title: autoTitle, hasHeading, plainText } = extractFloorCatalogTitle(sourceMes, {
+      isUser,
+      name,
+    });
+    const bmKey = String(idx);
+    const bookmarked = Object.prototype.hasOwnProperty.call(cleanBookmarks, bmKey);
+    const bookmarkNote = bookmarked ? String(cleanBookmarks[bmKey] || '').trim() : '';
+    const displayTitle = bookmarkNote || autoTitle;
+    const hiddenTokens = isHidden ? ' 已隐藏 隐藏 hidden' : '';
+    const searchHaystack = `${idx} #${idx} ${name} ${displayTitle} ${autoTitle}${hiddenTokens} ${plainText.slice(0, 600)}`.toLowerCase();
+
+    allItems.push({
+      mesId: idx,
+      isUser,
+      isHidden,
+      name,
+      autoTitle,
+      hasHeading,
+      bookmarked,
+      bookmarkNote,
+      displayTitle,
+      searchHaystack,
+    });
+  }
+
+  const aiCount = allItems.filter(it => !it.isUser).length;
+  const bookmarkCount = allItems.filter(it => it.bookmarked).length;
+  const hiddenCount = allItems.filter(it => it.isHidden).length;
+  const effectiveFilter = filter === 'ai' && aiCount === 0 && allItems.length > 0 ? 'all' : filter;
+
+  let filtered = allItems;
+  if (effectiveFilter === 'ai') {
+    filtered = allItems.filter(it => !it.isUser);
+  } else if (effectiveFilter === 'bookmarked') {
+    filtered = allItems.filter(it => it.bookmarked);
+  }
+
+  const q = String(query || '').trim().toLowerCase();
+  if (q) {
+    const numMatch = q.match(/^#?(\d+)$/);
+    if (numMatch) {
+      const targetNum = Number(numMatch[1]);
+      filtered = filtered.filter(
+        it => it.mesId === targetNum || it.searchHaystack.includes(q),
+      );
+    } else {
+      filtered = filtered.filter(it => it.searchHaystack.includes(q));
+    }
+  }
+
+  return {
+    items: filtered,
+    totalCount: allItems.length,
+    aiCount,
+    bookmarkCount,
+    hiddenCount,
+    effectiveFilter,
+  };
+}
+
+let cachedHostBoundedJumpFn = null;
+let hostBoundedJumpProbeDone = false;
+let hostBoundedJumpProbePromise = null;
+
+/**
+ * 探测 TauriTavern (TT 2.5+) 宿主 `/script.js` 导出的官方虚拟化按楼层跳转入口
+ * `jumpBoundedChatSurfaceToMessage(mesId)`（内部直连 ChatSurface.jumpToMessage -> virtual.force + scrollToIndex，
+ * 且自动解除尾部跟随，彻底绕开超长楼层下 scrollHeight 动态膨胀导致比例估算不收敛的问题）。
+ */
+export async function resolveHostBoundedJumpFn({
+  doc = globalThis.document,
+  ctx = null,
+  root = globalThis,
+  coreModule = null,
+} = {}) {
+  if (typeof coreModule?.jumpBoundedChatSurfaceToMessage === 'function') {
+    return coreModule.jumpBoundedChatSurfaceToMessage;
+  }
+  if (typeof ctx?.jumpBoundedChatSurfaceToMessage === 'function') {
+    return ctx.jumpBoundedChatSurfaceToMessage;
+  }
+  const apiJump = root?.__TAURITAVERN__?.api?.chatSurface?.jumpToMessage;
+  if (typeof apiJump === 'function') {
+    return apiJump.bind(root.__TAURITAVERN__.api.chatSurface);
+  }
+  if (hostBoundedJumpProbeDone) {
+    return cachedHostBoundedJumpFn;
+  }
+  if (!hostBoundedJumpProbePromise) {
+    hostBoundedJumpProbePromise = (async () => {
+      const candidates = [];
+      const base = doc?.baseURI || root?.location?.href || globalThis.location?.href || '';
+      if (base && /^(?:https?|tauri|capacitor|app):\/\//i.test(base)) {
+        try {
+          candidates.push(new URL('script.js', base).href);
+        } catch {
+          // ignore invalid base
+        }
+        candidates.push('/script.js');
+      }
+      const tried = new Set();
+      for (const spec of candidates) {
+        if (!spec || tried.has(spec)) continue;
+        tried.add(spec);
+        try {
+          const mod = await import(spec);
+          if (typeof mod?.jumpBoundedChatSurfaceToMessage === 'function') {
+            cachedHostBoundedJumpFn = mod.jumpBoundedChatSurfaceToMessage;
+            break;
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+      hostBoundedJumpProbeDone = true;
+      return cachedHostBoundedJumpFn;
+    })();
+  }
+  return await hostBoundedJumpProbePromise;
+}
+
+function waitForFloorNodeMount(chatEl, numId, { root = globalThis, timeoutMs = 300 } = {}) {
+  const immediate = queryFloorNodeInChat(chatEl, numId);
+  if (immediate) return Promise.resolve(immediate);
+  const win = root?.window || root || globalThis;
+  const maxWait = Math.max(40, Number(timeoutMs) || 300);
+
+  return new Promise(resolve => {
+    let done = false;
+    let observer = null;
+    let pollTimer = 0;
+    let stopTimer = 0;
+
+    const finish = node => {
+      if (done) return;
+      done = true;
+      observer?.disconnect?.();
+      if (pollTimer) clearInterval(pollTimer);
+      if (stopTimer) clearTimeout(stopTimer);
+      resolve(node || queryFloorNodeInChat(chatEl, numId));
+    };
+
+    const check = () => {
+      const hit = queryFloorNodeInChat(chatEl, numId);
+      if (hit) finish(hit);
+    };
+
+    if (typeof win?.MutationObserver === 'function') {
+      try {
+        observer = new win.MutationObserver(check);
+        observer.observe(chatEl, { childList: true, subtree: true });
+      } catch {
+        observer = null;
+      }
+    }
+
+    pollTimer = setInterval(check, 20);
+    stopTimer = setTimeout(() => finish(null), maxWait);
+    if (typeof win?.requestAnimationFrame === 'function') {
+      win.requestAnimationFrame(check);
+    }
+  });
+}
+
+function queryFloorNodeInChat(chatEl, numId) {
+  if (!chatEl || !Number.isInteger(numId) || numId < 0) return null;
+  const direct = chatEl.querySelector?.(`.mes[mesid="${numId}"]`);
+  if (direct) return direct;
+  const mesList =
+    typeof chatEl.querySelectorAll === 'function'
+      ? [...chatEl.querySelectorAll('.mes')]
+      : chatEl.children
+        ? [...chatEl.children]
+        : [];
+  return (
+    mesList.find(
+      n => n?.classList?.contains?.('mes') && Number(n?.getAttribute?.('mesid')) === numId,
+    ) || null
+  );
+}
+
+function resolveChatScrollContainer(chatEl) {
+  if (!chatEl) return null;
+  const selfMax = Math.round(Number(chatEl.scrollHeight || 0) - Number(chatEl.clientHeight || 0));
+  if (selfMax > 2) return chatEl;
+  if (chatEl.children && typeof chatEl.children.length === 'number') {
+    for (let i = 0; i < chatEl.children.length; i += 1) {
+      const child = chatEl.children[i];
+      if (!child || child.classList?.contains?.('mes')) continue;
+      const childMax = Math.round(Number(child.scrollHeight || 0) - Number(child.clientHeight || 0));
+      if (childMax > 2) return child;
+    }
+  }
+  return chatEl;
+}
+
+function writeChatScrollPosition(scrollEl, chatEl, ctx, top, behavior = 'auto') {
+  const safeTop = Math.max(0, Math.round(Number(top) || 0));
+  if (scrollEl === chatEl && typeof ctx?.scrollChatSurfaceTo === 'function') {
+    try {
+      ctx.scrollChatSurfaceTo({ top: safeTop, behavior });
+      return;
+    } catch {
+      // fallback to standard scrollTo below
+    }
+  }
+  if (typeof scrollEl?.scrollTo === 'function') {
+    scrollEl.scrollTo({ top: safeTop, behavior });
+  } else if (scrollEl) {
+    scrollEl.scrollTop = safeTop;
+  }
+}
+
+function readRenderedMesSnapshot(chatEl) {
+  const renderedNodes =
+    typeof chatEl?.querySelectorAll === 'function'
+      ? [...chatEl.querySelectorAll('.mes')]
+      : chatEl?.children
+        ? [...chatEl.children]
+        : [];
+  const ids = [];
+  let heightSum = 0;
+  let heightCount = 0;
+  for (const node of renderedNodes) {
+    if (!node?.classList?.contains?.('mes')) continue;
+    const id = Number(node.getAttribute?.('mesid'));
+    if (!Number.isInteger(id) || id < 0) continue;
+    ids.push(id);
+    const h =
+      Number(node.offsetHeight || 0) ||
+      Number(node.getBoundingClientRect?.().height || 0);
+    if (Number.isFinite(h) && h > 0) {
+      heightSum += h;
+      heightCount += 1;
+    }
+  }
+  if (ids.length === 0) {
+    return {
+      ids: [],
+      minId: -1,
+      maxId: -1,
+      avgFloorPx: 0,
+      signature: 'empty',
+    };
+  }
+  const minId = Math.min(...ids);
+  const maxId = Math.max(...ids);
+  return {
+    ids,
+    minId,
+    maxId,
+    avgFloorPx: heightCount > 0 ? Math.max(40, heightSum / heightCount) : 0,
+    signature: `${minId}:${maxId}:${ids.length}`,
+  };
+}
+
+/**
+ * 兼容 TauriTavern (TT 2.5+) 聊天 DOM 虚拟化（ChatSurface / TanStack Virtual）与截断分页：
+ * 1. 优先走 TT 官方宿主契约 `ctx.scrollChatSurfaceTo({ top, behavior: 'auto' })` 写入滚动位置，绝不与 ChatScrollAdapter 抢权；
+ * 2. 每次跳转后通过 MutationObserver + 短轮询等待虚拟列表真正把新切片投影进 DOM，再读 minId/maxId，
+ *    彻底杜绝异步投影未完成时误读旧切片导致区间被压死到 scrollTop=0 跳回聊天开头顶部的问题；
+ * 3. 若滚到顶边（scrollTop<=2）仍见 minId > targetId 且存在 `#show_more_messages`，自动触发展开旧楼层再重新收敛；
+ * 4. 若最终仍未能命中目标楼层，自动恢复起跳前的原始滚动位置，绝不把玩家丢在顶部。
+ */
+export async function locateVirtualizedFloorNode({
+  chatEl,
+  mesId,
+  totalFloors = 0,
+  maxIterations = 18,
+  waitFrame = null,
+  ctx = null,
+  showMoreFn = null,
+  settleTimeoutMs = 240,
+  root = globalThis,
+} = {}) {
+  const numId = Number(mesId);
+  if (!chatEl || !Number.isInteger(numId) || numId < 0) return null;
+
+  const immediate = queryFloorNodeInChat(chatEl, numId);
+  if (immediate) return immediate;
+
+  const win = root?.window || root || globalThis;
+  const doc = root?.document || globalThis.document;
+  const scrollEl = resolveChatScrollContainer(chatEl);
+  const initialScrollTop = Math.max(0, Math.round(Number(scrollEl?.scrollTop || 0)));
+
+  const readMaxScroll = () =>
+    Math.max(0, Math.round(Number(scrollEl?.scrollHeight || 0) - Number(scrollEl?.clientHeight || 0)));
+
+  const dispatchScrollHint = () => {
+    try {
+      if (typeof scrollEl?.dispatchEvent === 'function' && typeof win?.Event === 'function') {
+        scrollEl.dispatchEvent(new win.Event('scroll'));
+      }
+    } catch {
+      // ignore synthetic scroll errors
+    }
+  };
+
+  const waitOneTick = () =>
+    new Promise(resolve => {
+      if (typeof win?.requestAnimationFrame === 'function') {
+        win.requestAnimationFrame(() => resolve());
+      } else {
+        setTimeout(resolve, 16);
+      }
+    });
+
+  const waitForProjection = async (prevSig, prevMaxScroll) => {
+    if (typeof waitFrame === 'function') {
+      await waitFrame();
+      const hitNow = queryFloorNodeInChat(chatEl, numId);
+      const snapNow = readRenderedMesSnapshot(chatEl);
+      return {
+        hit: hitNow,
+        snap: snapNow,
+        changed: Boolean(hitNow || snapNow.signature !== prevSig || readMaxScroll() !== prevMaxScroll),
+      };
+    }
+
+    const deadline = Date.now() + Math.max(60, Number(settleTimeoutMs) || 240);
+    return await new Promise(resolve => {
+      let done = false;
+      let observer = null;
+      let pollTimer = 0;
+      let finishTimer = 0;
+
+      const finish = changed => {
+        if (done) return;
+        done = true;
+        observer?.disconnect?.();
+        if (pollTimer) clearInterval(pollTimer);
+        if (finishTimer) clearTimeout(finishTimer);
+        const hit = queryFloorNodeInChat(chatEl, numId);
+        const snap = readRenderedMesSnapshot(chatEl);
+        resolve({ hit, snap, changed: Boolean(changed || hit || snap.signature !== prevSig) });
+      };
+
+      const checkNow = () => {
+        const hit = queryFloorNodeInChat(chatEl, numId);
+        if (hit) {
+          finish(true);
+          return true;
+        }
+        const snap = readRenderedMesSnapshot(chatEl);
+        if (snap.signature !== prevSig || readMaxScroll() !== prevMaxScroll) {
+          // 投影切片已切换：再等一帧让虚拟列表完成尺寸测量与重排
+          waitOneTick().then(() => finish(true));
+          return true;
+        }
+        if (Date.now() >= deadline) {
+          finish(false);
+          return true;
+        }
+        return false;
+      };
+
+      if (typeof win?.MutationObserver === 'function') {
+        try {
+          observer = new win.MutationObserver(() => {
+            checkNow();
+          });
+          observer.observe(chatEl, { childList: true, subtree: true });
+        } catch {
+          observer = null;
+        }
+      }
+
+      pollTimer = setInterval(checkNow, 24);
+      finishTimer = setTimeout(() => finish(false), Math.max(80, Number(settleTimeoutMs) || 240) + 20);
+      waitOneTick().then(() => checkNow());
+    });
+  };
+
+  const tryExpandTruncatedHistory = async neededCount => {
+    const prevMax = readMaxScroll();
+    const prevSnap = readRenderedMesSnapshot(chatEl);
+    let triggered = false;
+    if (typeof showMoreFn === 'function') {
+      try {
+        await Promise.resolve(showMoreFn(Math.max(1, neededCount)));
+        triggered = true;
+      } catch {
+        // fallback to button click below
+      }
+    }
+    if (!triggered) {
+      const btn =
+        chatEl.querySelector?.('#show_more_messages') ||
+        doc?.getElementById?.('show_more_messages') ||
+        null;
+      if (btn && typeof btn.click === 'function') {
+        btn.click();
+        triggered = true;
+      }
+    }
+    if (!triggered) return false;
+    const waited = await waitForProjection(prevSnap.signature, prevMax);
+    return Boolean(waited.changed || readMaxScroll() > prevMax || readRenderedMesSnapshot(chatEl).minId < prevSnap.minId);
+  };
+
+  let maxScroll = readMaxScroll();
+  if (maxScroll <= 0) {
+    const snap0 = readRenderedMesSnapshot(chatEl);
+    if (snap0.minId > numId) {
+      await tryExpandTruncatedHistory(snap0.minId - numId + 2);
+      maxScroll = readMaxScroll();
+    }
+    const afterHit = queryFloorNodeInChat(chatEl, numId);
+    if (afterHit) return afterHit;
+    if (maxScroll <= 0) return null;
+  }
+
+  const knownTotal = Math.max(Number(totalFloors) || 0, numId + 1);
+  let lowScroll = 0;
+  let highScroll = maxScroll;
+  let lowId = 0;
+  let highId = Math.max(1, knownTotal - 1);
+
+  let nextScroll =
+    numId === 0
+      ? 0
+      : knownTotal > 1 && numId >= knownTotal - 1
+        ? maxScroll
+        : Math.round((numId / Math.max(1, knownTotal - 1)) * maxScroll);
+
+  let lastTriedScroll = -1;
+  let staleRetries = 0;
+  let showMoreAttempts = 0;
+  const rounds = Math.max(1, Math.min(30, Number(maxIterations) || 18));
+
+  for (let step = 0; step < rounds; step += 1) {
+    const targetTop = Math.max(0, Math.min(maxScroll, Math.round(nextScroll)));
+    if (targetTop === lastTriedScroll && step > 0) {
+      // 已停在同一处：若停在顶边且目标更靠前，尝试点一次「加载更多」展开被截断的早期楼层
+      const curSnap = readRenderedMesSnapshot(chatEl);
+      if (targetTop <= 2 && curSnap.minId > numId && showMoreAttempts < 6) {
+        showMoreAttempts += 1;
+        const expanded = await tryExpandTruncatedHistory(curSnap.minId - numId + 2);
+        if (expanded) {
+          const hitAfterExpand = queryFloorNodeInChat(chatEl, numId);
+          if (hitAfterExpand) return hitAfterExpand;
+          maxScroll = readMaxScroll();
+          lowScroll = 0;
+          highScroll = maxScroll;
+          lowId = 0;
+          highId = Math.max(1, knownTotal - 1);
+          lastTriedScroll = -1;
+          nextScroll =
+            numId === 0 ? 0 : Math.round((numId / Math.max(1, knownTotal - 1)) * maxScroll);
+          continue;
+        }
+      }
+      break;
+    }
+
+    const beforeScroll = Math.max(0, Math.round(Number(scrollEl?.scrollTop || 0)));
+    const beforeSnap = readRenderedMesSnapshot(chatEl);
+    const beforeMax = maxScroll;
+
+    lastTriedScroll = targetTop;
+    writeChatScrollPosition(scrollEl, chatEl, ctx, targetTop, 'auto');
+    dispatchScrollHint();
+
+    const projected = await waitForProjection(beforeSnap.signature, beforeMax);
+    if (projected.hit) return projected.hit;
+
+    const prevMaxScroll = maxScroll;
+    maxScroll = readMaxScroll();
+    if (maxScroll !== prevMaxScroll && prevMaxScroll > 0) {
+      const ratio = maxScroll / prevMaxScroll;
+      lowScroll = Math.max(0, Math.min(maxScroll, Math.round(lowScroll * ratio)));
+      highScroll = Math.max(lowScroll, Math.min(maxScroll, Math.round(highScroll * ratio)));
+    } else {
+      highScroll = Math.min(highScroll, maxScroll);
+      lowScroll = Math.min(lowScroll, highScroll);
+    }
+
+    const snap = projected.snap;
+    const curScroll = Math.max(0, Math.min(maxScroll, Math.round(Number(scrollEl?.scrollTop ?? targetTop))));
+
+    // 关键防误判护栏：大幅跳转后若 DOM 切片完全未变化（虚拟列表仍在异步渲染中），绝不据此错误夹死区间，先追加一拍等待再重读！
+    if (
+      !projected.changed &&
+      snap.signature === beforeSnap.signature &&
+      Math.abs(targetTop - beforeScroll) > 120 &&
+      staleRetries < 2
+    ) {
+      staleRetries += 1;
+      dispatchScrollHint();
+      const retryProj = await waitForProjection(beforeSnap.signature, maxScroll);
+      if (retryProj.hit) return retryProj.hit;
+      if (retryProj.snap.signature === beforeSnap.signature) {
+        // 依然停在原切片：若目标在顶边之外，优先检测是否被 chat_truncation 截断
+        if (targetTop <= 2 && retryProj.snap.minId > numId && showMoreAttempts < 6) {
+          showMoreAttempts += 1;
+          const expanded = await tryExpandTruncatedHistory(retryProj.snap.minId - numId + 2);
+          if (expanded) {
+            const hitNow = queryFloorNodeInChat(chatEl, numId);
+            if (hitNow) return hitNow;
+            maxScroll = readMaxScroll();
+            lowScroll = 0;
+            highScroll = maxScroll;
+            lowId = 0;
+            lastTriedScroll = -1;
+            continue;
+          }
+        }
+        // 不夹死区间，跳到中位再探测或退出恢复原位
+        const fallbackMid = Math.round((lowScroll + highScroll) / 2);
+        if (fallbackMid !== targetTop) {
+          nextScroll = fallbackMid;
+          continue;
+        }
+        break;
+      }
+    }
+    staleRetries = 0;
+
+    if (snap.ids.length === 0) {
+      nextScroll = Math.round((lowScroll + highScroll) / 2);
+      continue;
+    }
+
+    const { minId, maxId } = snap;
+    const avgFloorPx =
+      snap.avgFloorPx > 0
+        ? snap.avgFloorPx
+        : Math.max(60, maxScroll / Math.max(1, knownTotal));
+
+    if (numId < minId) {
+      if (curScroll <= 2 && showMoreAttempts < 6) {
+        showMoreAttempts += 1;
+        const expanded = await tryExpandTruncatedHistory(minId - numId + 2);
+        if (expanded) {
+          const hitNow = queryFloorNodeInChat(chatEl, numId);
+          if (hitNow) return hitNow;
+          maxScroll = readMaxScroll();
+          lowScroll = 0;
+          highScroll = maxScroll;
+          lowId = 0;
+          highId = Math.max(1, knownTotal - 1);
+          lastTriedScroll = -1;
+          nextScroll =
+            numId === 0 ? 0 : Math.round((numId / Math.max(1, knownTotal - 1)) * maxScroll);
+          continue;
+        }
+      }
+      highScroll = Math.min(highScroll, Math.max(0, curScroll - 1));
+      highId = Math.min(highId, minId);
+      if (numId === 0) {
+        nextScroll = 0;
+      } else {
+        const spanIds = Math.max(1, minId - lowId);
+        const ratioGuess = lowScroll + ((numId - lowId) / spanIds) * Math.max(0, curScroll - lowScroll);
+        const heightGuess = curScroll - (minId - numId) * avgFloorPx;
+        const blended = Math.round((ratioGuess + heightGuess) / 2);
+        nextScroll = Math.max(lowScroll, Math.min(highScroll, blended));
+        if (nextScroll >= curScroll) {
+          nextScroll = Math.floor((lowScroll + highScroll) / 2);
+        }
+      }
+    } else if (numId > maxId) {
+      lowScroll = Math.max(lowScroll, Math.min(maxScroll, curScroll + 1));
+      lowId = Math.max(lowId, maxId);
+      if (knownTotal > 1 && numId >= knownTotal - 1) {
+        nextScroll = maxScroll;
+      } else {
+        const spanIds = Math.max(1, highId - maxId);
+        const ratioGuess = curScroll + ((numId - maxId) / spanIds) * Math.max(0, highScroll - curScroll);
+        const heightGuess = curScroll + (numId - maxId) * avgFloorPx;
+        const blended = Math.round((ratioGuess + heightGuess) / 2);
+        nextScroll = Math.max(lowScroll, Math.min(highScroll, blended));
+        if (nextScroll <= curScroll) {
+          nextScroll = Math.ceil((lowScroll + highScroll) / 2);
+        }
+      }
+    } else {
+      // 目标楼层号已落在当前渲染区间 [minId, maxId] 内却无对应节点（例如空系统楼层），立即停止避免空转
+      break;
+    }
+
+    if (lowScroll > highScroll) {
+      break;
+    }
+  }
+
+  const finalHit = queryFloorNodeInChat(chatEl, numId);
+  if (finalHit) return finalHit;
+
+  // 未能命中时主动退回起跳前的原位置，绝不把玩家意外丢在聊天开头顶部
+  writeChatScrollPosition(scrollEl, chatEl, ctx, initialScrollTop, 'auto');
+  return null;
+}
+
+export function createReadingTools({
+  root = globalThis,
+  getContext,
+  perfEngine = null,
+  coreModule = null,
+  onBeforeOpenCatalog = null,
+  onOpenStateChange = null,
+  onAutoScrollStateChange = null,
+} = {}) {
+  let catalogOpen = false;
+  let catalogDockEl = null;
+  let catalogFilter = 'ai';
+  let catalogQuery = '';
+  let editingBookmarkMesId = -1;
+  let editingBookmarkDraft = '';
+  let outsideCleanup = null;
+  let flashTimer = 0;
+
+  let autoScrollActive = false;
+  let autoScrollPaused = false;
+  let autoScrollSpeedIdx = (() => {
+    try {
+      const saved = Number(root?.localStorage?.getItem?.(AUTOSCROLL_SPEED_STORAGE_KEY));
+      if (Number.isInteger(saved) && saved >= 0 && saved < AUTOSCROLL_SPEEDS.length) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 1; // 默认「适中」52px/s
+  })();
+  let autoScrollPillEl = null;
+  let autoScrollRaf = 0;
+  let autoScrollLastTs = 0;
+  let autoScrollCarryPx = 0;
+  let autoScrollCleanup = null;
+  let autoScrollTargetEl = null;
+  let autoScrollGpuAnims = [];
+  let autoScrollSegStart = 0;
+  let autoScrollSegDist = 0;
+  let autoScrollSegSpeed = AUTOSCROLL_SPEEDS[1].pxPerSec;
+  let autoScrollEngine = 'idle'; // 'idle' | 'gpu' | 'raf'
+
+  function el(doc, tag, className = '', text = '') {
+    const node = doc.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  }
+
+  function persistBookmarks(ctx, nextMap) {
+    if (!ctx || typeof ctx !== 'object') return;
+    if (!ctx.chatMetadata || typeof ctx.chatMetadata !== 'object') {
+      ctx.chatMetadata = {};
+    }
+    if (Object.keys(nextMap).length === 0) {
+      delete ctx.chatMetadata[BOOKMARK_META_KEY];
+    } else {
+      ctx.chatMetadata[BOOKMARK_META_KEY] = { ...nextMap };
+    }
+    if (typeof ctx.saveMetadataDebounced === 'function') {
+      ctx.saveMetadataDebounced();
+    } else if (typeof ctx.saveMetadata === 'function') {
+      void Promise.resolve(ctx.saveMetadata()).catch(() => {});
+    }
+  }
+
+  function toggleBookmark(mesId) {
+    const ctx = getContext?.();
+    if (!ctx) return;
+    const map = readChatBookmarks(ctx);
+    const key = String(mesId);
+    if (Object.prototype.hasOwnProperty.call(map, key)) {
+      delete map[key];
+      if (editingBookmarkMesId === mesId) {
+        editingBookmarkMesId = -1;
+        editingBookmarkDraft = '';
+      }
+    } else {
+      map[key] = '';
+    }
+    persistBookmarks(ctx, map);
+    renderCatalogListOnly();
+  }
+
+  function setBookmarkNote(mesId, note) {
+    const ctx = getContext?.();
+    if (!ctx) return;
+    const map = readChatBookmarks(ctx);
+    map[String(mesId)] = String(note || '').trim().slice(0, 40);
+    persistBookmarks(ctx, map);
+  }
+
+  function computeFloorScrollTop(chatEl, targetEl) {
+    const win = root?.window || root || globalThis;
+    let padTop = 12;
+    if (typeof win?.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(chatEl);
+        const spt = parseFloat(cs?.scrollPaddingTop || '0');
+        const pt = parseFloat(cs?.paddingTop || '0');
+        if (Number.isFinite(spt) && spt > 0) padTop = spt;
+        else if (Number.isFinite(pt) && pt > 0) padTop = pt;
+      } catch {
+        // 忽略计算样式异常，沿用默认 12px 留白
+      }
+    }
+    const rawTop = Number(targetEl.offsetTop);
+    if (
+      typeof targetEl.getBoundingClientRect === 'function' &&
+      typeof chatEl.getBoundingClientRect === 'function'
+    ) {
+      const tRect = targetEl.getBoundingClientRect();
+      const cRect = chatEl.getBoundingClientRect();
+      const curScrollTop = Number(chatEl.scrollTop || 0);
+      const hasValidRect =
+        Number.isFinite(tRect?.top) &&
+        Number.isFinite(cRect?.top) &&
+        (tRect.top !== cRect.top || curScrollTop > 0 || !(Number.isFinite(rawTop) && rawTop > 0));
+      if (hasValidRect) {
+        return Math.max(0, Math.round(curScrollTop + (tRect.top - cRect.top) - padTop));
+      }
+    }
+    return Number.isFinite(rawTop) ? Math.max(0, Math.round(rawTop - padTop)) : 0;
+  }
+
+  let settleJumpTimers = [];
+  let settleJumpAbortCleanup = null;
+
+  function clearJumpSettleTimer() {
+    while (settleJumpTimers.length) {
+      clearTimeout(settleJumpTimers.pop());
+    }
+    settleJumpAbortCleanup?.();
+    settleJumpAbortCleanup = null;
+  }
+
+  function scrollChatToFloorNode(doc, targetEl, mesId = null, { fromHostBoundedJump = false } = {}) {
+    const chatEl = doc?.getElementById?.('chat');
+    if (!chatEl || !targetEl) return;
+    clearJumpSettleTimer();
+
+    const ctx = getContext?.();
+    const scrollEl = resolveChatScrollContainer(chatEl);
+    const curScrollTop = Number(scrollEl.scrollTop || 0);
+    const top = computeFloorScrollTop(scrollEl, targetEl);
+    const longJump = fromHostBoundedJump || Math.abs(top - curScrollTop) > 1200;
+    const behavior = longJump ? 'auto' : 'smooth';
+    if (scrollEl === chatEl && typeof ctx?.scrollChatSurfaceTo === 'function') {
+      writeChatScrollPosition(scrollEl, chatEl, ctx, top, behavior);
+    } else if (typeof scrollEl.scrollTo === 'function') {
+      scrollEl.scrollTo({ top, behavior });
+    } else {
+      scrollEl.scrollTop = top;
+      targetEl.scrollIntoView?.({ behavior, block: 'start' });
+    }
+
+    // 多段温和重排校准：展开远古楼层或图片/content-visibility/虚拟列表解冻后，在滚动落定后精确对齐楼层顶部；
+    // 用户一旦触屏/滚轮立刻释放，绝不抢手
+    if (
+      typeof targetEl.getBoundingClientRect === 'function' &&
+      typeof scrollEl.getBoundingClientRect === 'function'
+    ) {
+      const cancelOnUser = () => clearJumpSettleTimer();
+      const abortEvents = ['wheel', 'touchstart', 'pointerdown'];
+      for (const evt of abortEvents) {
+        scrollEl.addEventListener?.(evt, cancelOnUser, { passive: true, once: true });
+      }
+      settleJumpAbortCleanup = () => {
+        for (const evt of abortEvents) {
+          scrollEl.removeEventListener?.(evt, cancelOnUser);
+        }
+      };
+
+      const parsedMesId = Number.isInteger(Number(mesId))
+        ? Number(mesId)
+        : Number(targetEl.getAttribute?.('mesid'));
+      const checkDelays = fromHostBoundedJump ? [140] : longJump ? [90, 260, 520] : [280, 580];
+      for (const delay of checkDelays) {
+        const id = setTimeout(() => {
+          settleJumpTimers = settleJumpTimers.filter(t => t !== id);
+          if (!chatEl.isConnected) {
+            clearJumpSettleTimer();
+            return;
+          }
+          const liveTarget = targetEl.isConnected
+            ? targetEl
+            : Number.isInteger(parsedMesId) && parsedMesId >= 0
+              ? queryFloorNodeInChat(chatEl, parsedMesId)
+              : null;
+          if (!liveTarget || !liveTarget.isConnected) {
+            clearJumpSettleTimer();
+            return;
+          }
+          const correctedTop = computeFloorScrollTop(scrollEl, liveTarget);
+          const currentScrollTop = Number(scrollEl.scrollTop || 0);
+          if (Math.abs(correctedTop - currentScrollTop) > (fromHostBoundedJump ? 24 : 16)) {
+            writeChatScrollPosition(scrollEl, chatEl, getContext?.(), correctedTop, 'auto');
+          }
+          if (settleJumpTimers.length === 0) {
+            settleJumpAbortCleanup?.();
+            settleJumpAbortCleanup = null;
+          }
+        }, delay);
+        settleJumpTimers.push(id);
+      }
+    }
+
+    if (flashTimer) {
+      clearTimeout(flashTimer);
+      flashTimer = 0;
+    }
+    targetEl.classList?.remove?.('stm-floor-jump-flash');
+    targetEl.classList?.add?.('stm-floor-jump-flash');
+    flashTimer = setTimeout(() => {
+      flashTimer = 0;
+      targetEl.classList?.remove?.('stm-floor-jump-flash');
+    }, 1500);
+  }
+
+  async function jumpToFloor(mesId) {
+    const doc = root?.document;
+    if (!doc) return false;
+    const chatEl = doc.getElementById?.('chat');
+    const numId = Number(mesId);
+    const ctx = getContext?.();
+
+    // 优先走 TauriTavern 2.5+ 官方虚拟化跳转入口 `jumpBoundedChatSurfaceToMessage(mesId)`：
+    // 内部直连 ChatSurface.jumpToMessage -> virtual.force + scrollToIndex 并解除尾部跟随，
+    // 在单楼高达数千像素、scrollHeight 动态变化数倍的长存档里也能一击精准定位！
+    if (chatEl && Number.isInteger(numId) && numId >= 0) {
+      const hostJumpFn = await resolveHostBoundedJumpFn({ doc, ctx, root, coreModule });
+      if (typeof hostJumpFn === 'function') {
+        closeCatalog();
+        try {
+          const jumpRet = await Promise.resolve(hostJumpFn(numId));
+          if (jumpRet !== false) {
+            const mountedNode = await waitForFloorNodeMount(chatEl, numId, {
+              root,
+              timeoutMs: 320,
+            });
+            if (mountedNode) {
+              // 等待一帧让虚拟列表完成挂载后的高度测量，再轻对齐到目标楼层顶部并高亮闪烁
+              const win = root?.window || root || globalThis;
+              await new Promise(resolve => {
+                if (typeof win?.requestAnimationFrame === 'function') {
+                  win.requestAnimationFrame(() => resolve());
+                } else {
+                  setTimeout(resolve, 16);
+                }
+              });
+              const liveNode = mountedNode.isConnected
+                ? mountedNode
+                : queryFloorNodeInChat(chatEl, numId) || mountedNode;
+              scrollChatToFloorNode(doc, liveNode, numId, { fromHostBoundedJump: true });
+              return true;
+            }
+          }
+        } catch {
+          // 宿主入口不可用或异常时自动降级到通用定位链路
+        }
+      }
+    }
+
+    let targetEl = null;
+    if (typeof perfEngine?.revealFloor === 'function') {
+      targetEl = await perfEngine.revealFloor(mesId);
+    }
+    if (!targetEl && chatEl) {
+      targetEl = queryFloorNodeInChat(chatEl, numId);
+    }
+    if (!targetEl && chatEl && Number.isInteger(numId) && numId >= 0) {
+      const totalFloors = Array.isArray(ctx?.chat) ? ctx.chat.length : 0;
+      if (totalFloors === 0 || numId < totalFloors) {
+        closeCatalog();
+        targetEl = await locateVirtualizedFloorNode({
+          chatEl,
+          mesId: numId,
+          totalFloors,
+          ctx,
+          root,
+        });
+      }
+    }
+    if (!targetEl) {
+      toastMessage(`未能定位第 #${mesId} 楼，请稍后重试`, 'warning');
+      return false;
+    }
+    closeCatalog();
+    scrollChatToFloorNode(doc, targetEl, numId);
+    return true;
+  }
+
+  function renderCatalogListOnly() {
+    if (!catalogDockEl) return;
+    const doc = root?.document;
+    if (!doc) return;
+    const ctx = getContext?.();
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const bookmarks = readChatBookmarks(ctx);
+    const domTextByMesId = new Map();
+    const chatEl = doc.getElementById?.('chat');
+    if (chatEl && typeof chatEl.querySelectorAll === 'function') {
+      const renderedNodes = chatEl.querySelectorAll('.mes[mesid]');
+      for (const node of renderedNodes) {
+        const mId = Number(node?.getAttribute?.('mesid'));
+        if (!Number.isInteger(mId) || mId < 0) continue;
+        const visible = extractVisibleDomMesText(node);
+        if (visible) domTextByMesId.set(mId, visible);
+      }
+    }
+    const data = buildFloorCatalogEntries(chat, {
+      bookmarks,
+      filter: catalogFilter,
+      query: catalogQuery,
+      domTextByMesId,
+    });
+
+    const countEl = catalogDockEl._countEl;
+    if (countEl) {
+      countEl.textContent =
+        data.hiddenCount > 0
+          ? `共 ${data.totalCount} 楼 · ${data.hiddenCount} 隐藏`
+          : `共 ${data.totalCount} 楼`;
+    }
+
+    const tabsWrap = catalogDockEl._tabsWrap;
+    if (tabsWrap) {
+      tabsWrap.replaceChildren();
+      const tabDefs = [
+        ['ai', `仅剧情 (${data.aiCount})`],
+        ['all', `全部 (${data.totalCount})`],
+        ['bookmarked', `书签 (${data.bookmarkCount})`],
+      ];
+      for (const [id, label] of tabDefs) {
+        const active = data.effectiveFilter === id;
+        const btn = el(doc, 'button', `stm-catalog-tab${active ? ' is-active' : ''}`, label);
+        btn.type = 'button';
+        btn.dataset.catalogFilter = id;
+        btn.addEventListener('click', () => {
+          catalogFilter = id;
+          renderCatalogListOnly();
+        });
+        tabsWrap.append(btn);
+      }
+
+      const jumpEndBtn = el(doc, 'button', 'stm-catalog-end-btn', '到底');
+      jumpEndBtn.type = 'button';
+      jumpEndBtn.title = '跳到最新楼层';
+      jumpEndBtn.addEventListener('click', () => {
+        if (data.totalCount > 0) {
+          void jumpToFloor(data.totalCount - 1);
+        }
+      });
+      tabsWrap.append(jumpEndBtn);
+    }
+
+    const listWrap = catalogDockEl._listWrap;
+    if (!listWrap) return;
+    listWrap.replaceChildren();
+
+    if (data.items.length === 0) {
+      const emptyText =
+        data.totalCount === 0
+          ? '当前还没有聊天楼层'
+          : data.effectiveFilter === 'bookmarked'
+            ? '还没有收藏书签，点楼层右侧星标即可加入'
+            : '没有找到匹配的楼层';
+      listWrap.append(el(doc, 'div', 'stm-catalog-empty', emptyText));
+      return;
+    }
+
+    for (const item of data.items) {
+      const row = el(
+        doc,
+        'div',
+        `stm-catalog-row${item.bookmarked ? ' is-bookmarked' : ''}${item.hasHeading ? ' is-heading' : ''}${item.isHidden ? ' is-hidden-floor' : ''}`,
+      );
+      row.dataset.mesId = String(item.mesId);
+
+      const mainBtn = el(doc, 'button', 'stm-catalog-row-main');
+      mainBtn.type = 'button';
+      mainBtn.addEventListener('click', () => {
+        void jumpToFloor(item.mesId);
+      });
+
+      const floorTag = el(doc, 'span', 'stm-catalog-floor-num', `#${item.mesId}`);
+      const titleSpan = el(doc, 'span', 'stm-catalog-row-title', item.displayTitle);
+      mainBtn.append(floorTag);
+      if (data.effectiveFilter === 'all' && item.isUser) {
+        mainBtn.append(el(doc, 'span', 'stm-catalog-role-tag', '我'));
+      }
+      if (item.isHidden) {
+        const hiddenTag = el(doc, 'span', 'stm-catalog-hidden-tag', '已隐藏');
+        hiddenTag.title = '该楼层已隐藏（不会发给 AI）';
+        mainBtn.append(hiddenTag);
+      }
+      mainBtn.append(titleSpan);
+
+      const actionsWrap = el(doc, 'div', 'stm-catalog-row-actions');
+      if (item.bookmarked) {
+        const noteBtn = el(doc, 'button', 'stm-catalog-icon-btn stm-catalog-note-btn');
+        noteBtn.type = 'button';
+        noteBtn.title = '给这条书签写短标题';
+        noteBtn.setAttribute('aria-label', noteBtn.title);
+        noteBtn.innerHTML = svgMarkup('edit');
+        noteBtn.addEventListener('click', evt => {
+          evt.stopPropagation();
+          if (editingBookmarkMesId === item.mesId) {
+            editingBookmarkMesId = -1;
+            editingBookmarkDraft = '';
+          } else {
+            editingBookmarkMesId = item.mesId;
+            editingBookmarkDraft = item.bookmarkNote || '';
+          }
+          renderCatalogListOnly();
+        });
+        actionsWrap.append(noteBtn);
+      }
+
+      const starBtn = el(
+        doc,
+        'button',
+        `stm-catalog-icon-btn stm-catalog-star-btn${item.bookmarked ? ' is-active' : ''}`,
+      );
+      starBtn.type = 'button';
+      starBtn.title = item.bookmarked ? '取消书签' : '加入书签';
+      starBtn.setAttribute('aria-label', starBtn.title);
+      starBtn.innerHTML = svgMarkup('bookmark');
+      starBtn.addEventListener('click', evt => {
+        evt.stopPropagation();
+        toggleBookmark(item.mesId);
+      });
+      actionsWrap.append(starBtn);
+
+      row.append(mainBtn, actionsWrap);
+      listWrap.append(row);
+
+      if (item.bookmarked && editingBookmarkMesId === item.mesId) {
+        const noteRow = el(doc, 'div', 'stm-catalog-note-row');
+        const noteInput = el(doc, 'input', 'stm-catalog-note-input');
+        noteInput.type = 'text';
+        noteInput.maxLength = 40;
+        noteInput.placeholder = '输入章节短标签（留空还原自动提取）…';
+        noteInput.value = editingBookmarkDraft;
+        noteInput.addEventListener('input', () => {
+          editingBookmarkDraft = noteInput.value;
+        });
+        const commitNote = () => {
+          setBookmarkNote(item.mesId, editingBookmarkDraft || noteInput.value);
+          editingBookmarkMesId = -1;
+          editingBookmarkDraft = '';
+          renderCatalogListOnly();
+        };
+        noteInput.addEventListener('keydown', evt => {
+          if (evt.key === 'Enter') {
+            evt.preventDefault();
+            commitNote();
+          } else if (evt.key === 'Escape') {
+            editingBookmarkMesId = -1;
+            editingBookmarkDraft = '';
+            renderCatalogListOnly();
+          }
+        });
+        const saveBtn = el(doc, 'button', 'stm-catalog-note-save', '保存');
+        saveBtn.type = 'button';
+        saveBtn.addEventListener('click', commitNote);
+        noteRow.append(noteInput, saveBtn);
+        listWrap.append(noteRow);
+      }
+    }
+  }
+
+  function ensureCatalogDock(doc) {
+    if (catalogDockEl && catalogDockEl.isConnected) return catalogDockEl;
+    doc.getElementById?.('stm-catalog-dock')?.remove?.();
+
+    const dock = el(doc, 'aside', 'stm-dock stm-catalog-dock');
+    dock.id = 'stm-catalog-dock';
+    dock.setAttribute('role', 'dialog');
+    dock.setAttribute('aria-label', '楼层目录');
+
+    const head = el(doc, 'div', 'stm-catalog-header');
+    const titleWrap = el(doc, 'div', 'stm-catalog-title-wrap');
+    titleWrap.append(
+      createIconNode(doc, 'toc', 'stm-inline-svg'),
+      el(doc, 'strong', 'stm-catalog-title', '楼层目录'),
+    );
+    const countEl = el(doc, 'span', 'stm-catalog-count', '');
+    titleWrap.append(countEl);
+
+    const closeBtn = el(doc, 'button', 'stm-catalog-close-btn');
+    closeBtn.type = 'button';
+    closeBtn.title = '关闭目录';
+    closeBtn.setAttribute('aria-label', '关闭目录');
+    closeBtn.innerHTML = svgMarkup('close');
+    closeBtn.addEventListener('click', () => closeCatalog());
+    head.append(titleWrap, closeBtn);
+
+    const body = el(doc, 'div', 'stm-dock-body stm-catalog-body');
+
+    const searchWrap = el(doc, 'div', 'stm-catalog-search-wrap');
+    const searchInput = el(doc, 'input', 'stm-catalog-search-input');
+    searchInput.type = 'search';
+    searchInput.placeholder = '搜楼层号（如 #12）、标题或正文关键词…';
+    searchInput.value = catalogQuery;
+    searchInput.addEventListener('input', () => {
+      catalogQuery = searchInput.value;
+      renderCatalogListOnly();
+    });
+    searchWrap.append(createIconNode(doc, 'search', 'stm-catalog-search-icon'), searchInput);
+
+    const tabsWrap = el(doc, 'div', 'stm-catalog-tabs');
+    const listWrap = el(doc, 'div', 'stm-catalog-list');
+
+    body.append(searchWrap, tabsWrap, listWrap);
+    dock.append(head, body);
+    dock._countEl = countEl;
+    dock._searchInput = searchInput;
+    dock._tabsWrap = tabsWrap;
+    dock._listWrap = listWrap;
+
+    doc.body?.append(dock);
+    catalogDockEl = dock;
+    return dock;
+  }
+
+  function attachOutsideDismiss() {
+    outsideCleanup?.();
+    const doc = root?.document;
+    if (!doc) return;
+    const onPointerDown = evt => {
+      if (!catalogOpen || !catalogDockEl) return;
+      const target = evt?.target;
+      if (target && catalogDockEl.contains?.(target)) return;
+      if (target?.closest?.('#stm-option-catalog')) return;
+      closeCatalog();
+    };
+    const onKeyDown = evt => {
+      if (evt?.key === 'Escape' && catalogOpen) {
+        closeCatalog();
+      }
+    };
+    doc.addEventListener?.('pointerdown', onPointerDown, true);
+    doc.addEventListener?.('keydown', onKeyDown);
+    outsideCleanup = () => {
+      doc.removeEventListener?.('pointerdown', onPointerDown, true);
+      doc.removeEventListener?.('keydown', onKeyDown);
+    };
+  }
+
+  function openCatalog() {
+    const doc = root?.document;
+    if (!doc) return;
+    onBeforeOpenCatalog?.();
+    closeAllNativeDrawers();
+    ensureCatalogDock(doc);
+    catalogOpen = true;
+    editingBookmarkMesId = -1;
+    editingBookmarkDraft = '';
+    if (catalogDockEl._searchInput) {
+      catalogDockEl._searchInput.value = catalogQuery;
+    }
+    catalogDockEl.classList.add('is-open');
+    renderCatalogListOnly();
+    attachOutsideDismiss();
+    onOpenStateChange?.(true);
+  }
+
+  function closeCatalog() {
+    if (!catalogOpen && !catalogDockEl) return;
+    catalogOpen = false;
+    editingBookmarkMesId = -1;
+    editingBookmarkDraft = '';
+    outsideCleanup?.();
+    outsideCleanup = null;
+    catalogDockEl?.classList?.remove?.('is-open');
+    catalogDockEl?.remove?.();
+    catalogDockEl = null;
+    onOpenStateChange?.(false);
+  }
+
+  function toggleCatalog() {
+    if (catalogOpen) closeCatalog();
+    else openCatalog();
+  }
+
+  // ===========================================================================
+  // 自动滚动（自动阅读）：GPU 合成器分段接力引擎（参考 @matt1tyahu 自动滚屏 V1.1 思路），
+  // 绕过 JS 帧率与主线程 scrollTop 抖动，满帧适配 60/90/120Hz；不支持 WAAPI 时自动降级 rAF。
+  // ===========================================================================
+
+  function lockScrollTarget(el) {
+    if (!el?.style) return;
+    el.style.setProperty?.('scroll-behavior', 'auto', 'important');
+    el.style.setProperty?.('scroll-snap-type', 'none', 'important');
+    el.style.setProperty?.('overflow-anchor', 'none', 'important');
+  }
+
+  function unlockScrollTarget(el) {
+    if (!el?.style) return;
+    el.style.removeProperty?.('scroll-behavior');
+    el.style.removeProperty?.('scroll-snap-type');
+    el.style.removeProperty?.('overflow-anchor');
+  }
+
+  function bindAutoScrollTarget(el) {
+    if (autoScrollTargetEl === el) return;
+    if (autoScrollTargetEl) {
+      unlockScrollTarget(autoScrollTargetEl);
+    }
+    autoScrollTargetEl = el || null;
+    if (autoScrollTargetEl && autoScrollActive && !autoScrollPaused) {
+      lockScrollTarget(autoScrollTargetEl);
+    }
+  }
+
+  function syncAutoScrollPillUi() {
+    if (!autoScrollPillEl) return;
+    const speed = AUTOSCROLL_SPEEDS[autoScrollSpeedIdx] || AUTOSCROLL_SPEEDS[1];
+    const toggleBtn = autoScrollPillEl._toggleBtn;
+    const speedBtn = autoScrollPillEl._speedBtn;
+    autoScrollPillEl.classList.toggle('is-paused', autoScrollPaused);
+    if (toggleBtn) {
+      toggleBtn.innerHTML = svgMarkup(autoScrollPaused ? 'play' : 'pause');
+      toggleBtn.title = autoScrollPaused ? '继续自动滚动' : '暂停自动滚动';
+      toggleBtn.setAttribute('aria-label', toggleBtn.title);
+    }
+    if (speedBtn) {
+      speedBtn.textContent = autoScrollPaused ? `已暂停 · ${speed.label}` : `滚动 · ${speed.label}`;
+    }
+  }
+
+  function cancelAutoScrollFrame() {
+    if (autoScrollRaf) {
+      if (typeof root?.cancelAnimationFrame === 'function') {
+        root.cancelAnimationFrame(autoScrollRaf);
+      } else {
+        clearTimeout(autoScrollRaf);
+      }
+      autoScrollRaf = 0;
+    }
+  }
+
+  function settleGpuSegment(continueNext = false) {
+    if (autoScrollGpuAnims.length === 0) {
+      autoScrollSegDist = 0;
+      if (continueNext && autoScrollActive && !autoScrollPaused && !root?.document?.hidden) {
+        startAutoScrollEngine();
+      }
+      return;
+    }
+
+    let moved = 0;
+    const master = autoScrollGpuAnims[0];
+    if (master) {
+      if (master.playState === 'finished') {
+        moved = autoScrollSegDist;
+      } else if (typeof master.currentTime === 'number' && master.currentTime > 0) {
+        moved = Math.min(autoScrollSegDist, (master.currentTime / 1000) * autoScrollSegSpeed);
+      }
+    }
+
+    if (autoScrollTargetEl && moved > 0.5) {
+      const maxScrollTop = Math.max(
+        0,
+        (Number(autoScrollTargetEl.scrollHeight) || 0) - (Number(autoScrollTargetEl.clientHeight) || 0),
+      );
+      const nextTop =
+        maxScrollTop > 0
+          ? Math.min(maxScrollTop, autoScrollSegStart + moved)
+          : autoScrollSegStart + moved;
+      autoScrollTargetEl.scrollTop = nextTop;
+    }
+
+    for (let i = 0; i < autoScrollGpuAnims.length; i += 1) {
+      try {
+        autoScrollGpuAnims[i].onfinish = null;
+        autoScrollGpuAnims[i].cancel?.();
+      } catch {
+        // ignore cancel error
+      }
+    }
+    autoScrollGpuAnims = [];
+    autoScrollSegDist = 0;
+
+    if (continueNext && autoScrollActive && !autoScrollPaused && !root?.document?.hidden) {
+      startAutoScrollEngine();
+    }
+  }
+
+  function pauseAutoScroll(reason = '') {
+    if (!autoScrollActive || autoScrollPaused) return;
+    autoScrollPaused = true;
+    autoScrollCarryPx = 0;
+    settleGpuSegment(false);
+    cancelAutoScrollFrame();
+    autoScrollEngine = 'idle';
+    if (autoScrollTargetEl) {
+      unlockScrollTarget(autoScrollTargetEl);
+    }
+    syncAutoScrollPillUi();
+    if (reason === 'bottom') {
+      toastMessage('已滚动至对话底部', 'info');
+    }
+    onAutoScrollStateChange?.(false);
+  }
+
+  function stepAutoScroll(nowTs) {
+    autoScrollRaf = 0;
+    if (!autoScrollActive || autoScrollPaused) return;
+    const doc = root?.document;
+    const chatEl = doc?.getElementById?.('chat');
+    if (!chatEl) {
+      stopAutoScroll();
+      return;
+    }
+
+    const ts = Number.isFinite(nowTs) ? nowTs : Date.now();
+    const dtMs = autoScrollLastTs > 0 ? Math.min(80, Math.max(0, ts - autoScrollLastTs)) : 16;
+    autoScrollLastTs = ts;
+
+    const maxScrollTop = Math.max(0, (Number(chatEl.scrollHeight) || 0) - (Number(chatEl.clientHeight) || 0));
+    const curTop = Number(chatEl.scrollTop) || 0;
+    if (maxScrollTop > 4 && curTop >= maxScrollTop - 2) {
+      pauseAutoScroll('bottom');
+      return;
+    }
+
+    const speed = AUTOSCROLL_SPEEDS[autoScrollSpeedIdx] || AUTOSCROLL_SPEEDS[1];
+    autoScrollCarryPx += (speed.pxPerSec * dtMs) / 1000;
+    const wholePx = Math.trunc(autoScrollCarryPx);
+    if (wholePx >= 1) {
+      autoScrollCarryPx -= wholePx;
+      const nextTop = maxScrollTop > 0 ? Math.min(maxScrollTop, curTop + wholePx) : curTop + wholePx;
+      chatEl.scrollTop = nextTop;
+      if (maxScrollTop > 4 && nextTop >= maxScrollTop - 1) {
+        pauseAutoScroll('bottom');
+        return;
+      }
+    }
+
+    const req = root?.requestAnimationFrame || (fn => setTimeout(() => fn(Date.now()), 16));
+    autoScrollRaf = req(stepAutoScroll);
+  }
+
+  function tryStartGpuSegment(chatEl, speedPxPerSec) {
+    if (!chatEl || typeof chatEl.getBoundingClientRect !== 'function') return false;
+    const maxScrollTop = Math.max(0, (Number(chatEl.scrollHeight) || 0) - (Number(chatEl.clientHeight) || 0));
+    const startTop = Number(chatEl.scrollTop) || 0;
+    const remaining = maxScrollTop - startTop;
+    if (maxScrollTop > 4 && remaining <= 1.5) {
+      pauseAutoScroll('bottom');
+      return true;
+    }
+    if (remaining <= 1) return false;
+
+    const dist = Math.min(remaining, Math.max(AUTOSCROLL_GPU_SEGMENT_MAX_PX, speedPxPerSec * 8));
+    const chatRect = chatEl.getBoundingClientRect();
+    if (!chatRect || chatRect.height <= 0) return false;
+
+    const minTop = chatRect.top - 250;
+    const maxBottom = chatRect.bottom + dist + 250;
+    const children = chatEl.children || [];
+    const targets = [];
+
+    for (let i = 0; i < children.length; i += 1) {
+      const ch = children[i];
+      if (!ch || ch.tagName === 'STYLE' || ch.tagName === 'SCRIPT') continue;
+      if (typeof ch.animate !== 'function' || typeof ch.getBoundingClientRect !== 'function') continue;
+      const r = ch.getBoundingClientRect();
+      if (r && r.height > 0 && r.bottom >= minTop && r.top <= maxBottom) {
+        targets.push(ch);
+      }
+    }
+
+    if (targets.length === 0) return false;
+
+    const durationMs = Math.max(16, (dist / speedPxPerSec) * 1000);
+    const keyframes = [
+      { transform: 'translate3d(0, 0, 0)' },
+      { transform: `translate3d(0, -${dist}px, 0)` },
+    ];
+    const timing = {
+      duration: durationMs,
+      easing: 'linear',
+      fill: 'forwards',
+    };
+
+    const anims = [];
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        const anim = targets[i].animate(keyframes, timing);
+        if (!anim) continue;
+        anims.push(anim);
+      }
+    } catch {
+      for (const anim of anims) {
+        try {
+          anim.cancel?.();
+        } catch {
+          // ignore
+        }
+      }
+      return false;
+    }
+
+    if (anims.length === 0) return false;
+
+    autoScrollSegStart = startTop;
+    autoScrollSegDist = dist;
+    autoScrollSegSpeed = speedPxPerSec;
+    autoScrollGpuAnims = anims;
+    autoScrollEngine = 'gpu';
+
+    anims[0].onfinish = () => {
+      if (!autoScrollActive || autoScrollPaused || root?.document?.hidden) return;
+      settleGpuSegment(true);
+    };
+    return true;
+  }
+
+  function startAutoScrollEngine() {
+    if (!autoScrollActive || autoScrollPaused) return;
+    const doc = root?.document;
+    const chatEl = doc?.getElementById?.('chat');
+    if (!chatEl) {
+      stopAutoScroll();
+      return;
+    }
+
+    bindAutoScrollTarget(chatEl);
+    lockScrollTarget(chatEl);
+    cancelAutoScrollFrame();
+
+    const speed = AUTOSCROLL_SPEEDS[autoScrollSpeedIdx] || AUTOSCROLL_SPEEDS[1];
+    if (tryStartGpuSegment(chatEl, speed.pxPerSec)) {
+      return;
+    }
+
+    // 降级兜底：无 WAAPI 或无可见子节点时走平滑 rAF 推进
+    autoScrollEngine = 'raf';
+    autoScrollLastTs = 0;
+    autoScrollCarryPx = 0;
+    const req = root?.requestAnimationFrame || (fn => setTimeout(() => fn(Date.now()), 16));
+    autoScrollRaf = req(stepAutoScroll);
+  }
+
+  function resumeAutoScroll() {
+    if (!autoScrollActive) return;
+    autoScrollPaused = false;
+    autoScrollLastTs = 0;
+    autoScrollCarryPx = 0;
+    syncAutoScrollPillUi();
+    settleGpuSegment(false);
+    cancelAutoScrollFrame();
+    startAutoScrollEngine();
+    onAutoScrollStateChange?.(true);
+  }
+
+  function cycleAutoScrollSpeed() {
+    autoScrollSpeedIdx = (autoScrollSpeedIdx + 1) % AUTOSCROLL_SPEEDS.length;
+    try {
+      root?.localStorage?.setItem?.(AUTOSCROLL_SPEED_STORAGE_KEY, String(autoScrollSpeedIdx));
+    } catch {
+      // ignore storage errors
+    }
+    syncAutoScrollPillUi();
+    if (autoScrollActive && !autoScrollPaused && autoScrollGpuAnims.length > 0) {
+      settleGpuSegment(true);
+    }
+  }
+
+  function ensureAutoScrollPill(doc) {
+    if (autoScrollPillEl && autoScrollPillEl.isConnected) return autoScrollPillEl;
+    doc.getElementById?.('stm-autoscroll-pill')?.remove?.();
+
+    const pill = el(doc, 'div', 'stm-autoscroll-pill');
+    pill.id = 'stm-autoscroll-pill';
+    pill.setAttribute('role', 'region');
+    pill.setAttribute('aria-label', '自动滚动控制条');
+
+    const toggleBtn = el(doc, 'button', 'stm-autoscroll-btn stm-autoscroll-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.addEventListener('click', evt => {
+      evt.stopPropagation();
+      if (autoScrollPaused) resumeAutoScroll();
+      else pauseAutoScroll('user');
+    });
+
+    const speedBtn = el(doc, 'button', 'stm-autoscroll-speed');
+    speedBtn.type = 'button';
+    speedBtn.title = '点击切换滚动速度（慢 / 适中 / 快 / 较快）';
+    speedBtn.addEventListener('click', evt => {
+      evt.stopPropagation();
+      cycleAutoScrollSpeed();
+    });
+
+    const closeBtn = el(doc, 'button', 'stm-autoscroll-btn stm-autoscroll-close');
+    closeBtn.type = 'button';
+    closeBtn.title = '结束自动滚动';
+    closeBtn.setAttribute('aria-label', '结束自动滚动');
+    closeBtn.innerHTML = svgMarkup('close');
+    closeBtn.addEventListener('click', evt => {
+      evt.stopPropagation();
+      stopAutoScroll();
+    });
+
+    pill.append(toggleBtn, speedBtn, closeBtn);
+    pill._toggleBtn = toggleBtn;
+    pill._speedBtn = speedBtn;
+
+    doc.body?.append(pill);
+    autoScrollPillEl = pill;
+    return pill;
+  }
+
+  function attachAutoScrollInterruptGuards(doc) {
+    autoScrollCleanup?.();
+    const onInteract = evt => {
+      if (!autoScrollActive || autoScrollPaused) return;
+      const target = evt?.target;
+      if (target && autoScrollPillEl?.contains?.(target)) return;
+      pauseAutoScroll('interact');
+    };
+    const onKeyDown = evt => {
+      if (!autoScrollActive || autoScrollPaused) return;
+      if (
+        ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Escape'].includes(
+          evt?.key,
+        )
+      ) {
+        if (evt.key === 'Escape') {
+          stopAutoScroll();
+        } else {
+          pauseAutoScroll('key');
+        }
+      }
+    };
+    const onVisibility = () => {
+      if (doc.hidden && autoScrollActive && !autoScrollPaused) {
+        pauseAutoScroll('hidden');
+      }
+    };
+
+    root?.addEventListener?.('wheel', onInteract, { passive: true });
+    root?.addEventListener?.('touchstart', onInteract, { passive: true });
+    doc.addEventListener?.('keydown', onKeyDown);
+    doc.addEventListener?.('visibilitychange', onVisibility);
+    autoScrollCleanup = () => {
+      root?.removeEventListener?.('wheel', onInteract);
+      root?.removeEventListener?.('touchstart', onInteract);
+      doc.removeEventListener?.('keydown', onKeyDown);
+      doc.removeEventListener?.('visibilitychange', onVisibility);
+    };
+  }
+
+  function startAutoScroll() {
+    const doc = root?.document;
+    if (!doc) return false;
+    const chatEl = doc.getElementById?.('chat');
+    if (!chatEl) {
+      toastMessage('请先进入角色对话再开启自动滚动', 'info');
+      return false;
+    }
+    autoScrollActive = true;
+    ensureAutoScrollPill(doc);
+    attachAutoScrollInterruptGuards(doc);
+    resumeAutoScroll();
+    return true;
+  }
+
+  function stopAutoScroll() {
+    const wasActive = autoScrollActive;
+    autoScrollActive = false;
+    autoScrollPaused = false;
+    autoScrollLastTs = 0;
+    autoScrollCarryPx = 0;
+    settleGpuSegment(false);
+    cancelAutoScrollFrame();
+    autoScrollEngine = 'idle';
+    if (autoScrollTargetEl) {
+      unlockScrollTarget(autoScrollTargetEl);
+      autoScrollTargetEl = null;
+    }
+    autoScrollCleanup?.();
+    autoScrollCleanup = null;
+    autoScrollPillEl?.remove?.();
+    autoScrollPillEl = null;
+    if (wasActive) {
+      onAutoScrollStateChange?.(false);
+    }
+  }
+
+  function toggleAutoScroll() {
+    if (autoScrollActive) {
+      stopAutoScroll();
+      return false;
+    }
+    return startAutoScroll();
+  }
+
+  function handleChatChanged() {
+    clearJumpSettleTimer();
+    catalogQuery = '';
+    editingBookmarkMesId = -1;
+    editingBookmarkDraft = '';
+    stopAutoScroll();
+    if (catalogOpen) {
+      renderCatalogListOnly();
+    }
+  }
+
+  function destroy() {
+    clearJumpSettleTimer();
+    if (flashTimer) {
+      clearTimeout(flashTimer);
+      flashTimer = 0;
+    }
+    closeCatalog();
+    stopAutoScroll();
+  }
+
+  return {
+    openCatalog,
+    closeCatalog,
+    toggleCatalog,
+    isCatalogOpen: () => catalogOpen,
+    jumpToFloor,
+    startAutoScroll,
+    pauseAutoScroll,
+    resumeAutoScroll,
+    stopAutoScroll,
+    toggleAutoScroll,
+    cycleAutoScrollSpeed,
+    isAutoScrollActive: () => autoScrollActive,
+    isAutoScrollRunning: () => autoScrollActive && !autoScrollPaused,
+    getAutoScrollEngine: () => autoScrollEngine,
+    getAutoScrollSpeed: () => AUTOSCROLL_SPEEDS[autoScrollSpeedIdx] || AUTOSCROLL_SPEEDS[1],
+    handleChatChanged,
+    destroy,
+  };
+}

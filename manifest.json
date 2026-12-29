@@ -1,0 +1,17 @@
+{
+  "display_name": "SillyTavern 伴侣 · 个人优化版",
+  "loading_order": 120,
+  "requires": [],
+  "optional": [],
+  "js": "dist/js/app-66d6e19e.js",
+  "css": "dist/mobile-31593bdd63ea.css",
+  "author": "砚台 (ayan-atelier) · 私人优化",
+  "version": "1.1.37-mobile.1",
+  "minimum_client_version": "1.12.0",
+  "homePage": "https://github.com/qizhanxingyue/st-mate-personal",
+  "auto_update": false,
+  "hooks": {
+    "enable": "onEnable",
+    "disable": "onDisable"
+  }
+}
